@@ -44,6 +44,11 @@ func NewDiscordSession(ctx context.Context, link http.RoundTripper, token string
 
 	session.Client = commsync.NewLinkClient(link, 20*time.Second)
 	session.GatewayHTTPClient = commsync.NewGatewayClient(link)
+	// The token is CommSync Link's marker; the computer puts the real token
+	// into each request and message. It reads every gateway message, so no
+	// message may be compressed (commsync.NewGatewayClient).
+	session.Compress = false
+	session.Identify.Compress = false
 
 	// Don't bother tracking things we don't care/support right now. Presences
 	// are especially expensive to track as they occur extremely frequently.

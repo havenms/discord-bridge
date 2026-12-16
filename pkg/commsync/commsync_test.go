@@ -165,10 +165,12 @@ func TestValidateGatewayURL(t *testing.T) {
 
 type recorder struct {
 	hosts []string
+	urls  []string
 }
 
 func (r *recorder) RoundTrip(req *http.Request) (*http.Response, error) {
 	r.hosts = append(r.hosts, req.URL.Host)
+	r.urls = append(r.urls, req.URL.String())
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
 }
 
@@ -201,6 +203,21 @@ func TestGatewayClientSendsEveryGatewayHostToOneHost(t *testing.T) {
 		if IsGatewayHost(host) != want {
 			t.Errorf("IsGatewayHost(%q) = %v", host, !want)
 		}
+	}
+}
+
+// The computer reads each gateway message, so the bridge asks for plain
+// JSON: no zlib-stream.
+func TestGatewayClientAsksForPlainMessages(t *testing.T) {
+	link := &recorder{}
+	client := NewGatewayClient(link)
+	resp, err := client.Get("https://gateway-us-east1-b.discord.gg/?v=9&encoding=json&compress=zlib-stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if link.urls[0] != "https://gateway.discord.gg/?encoding=json&v=9" {
+		t.Fatalf("gateway url: %s", link.urls[0])
 	}
 }
 

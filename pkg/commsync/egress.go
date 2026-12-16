@@ -76,14 +76,26 @@ func NewGatewayClient(link http.RoundTripper) *http.Client {
 	return &http.Client{Transport: gatewayTransport{link: link}}
 }
 
-// gatewayTransport sends every gateway host to GatewayHost.
+// gatewayTransport sends every gateway host to GatewayHost, and asks for
+// plain JSON messages.
+//
+// The computer keeps the Discord token. It puts the token into the
+// IDENTIFY and RESUME messages, and it takes a new token out of READY, so
+// it must read each message. A compressed message it cannot read ends the
+// socket. So the gateway URL carries no `compress` parameter, and Discord
+// sends each message as a text frame that discordgo reads as JSON.
 type gatewayTransport struct{ link http.RoundTripper }
 
 func (g gatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if IsGatewayHost(req.URL.Hostname()) && req.URL.Host != GatewayHost {
+	if IsGatewayHost(req.URL.Hostname()) {
 		req = req.Clone(req.Context())
 		req.URL.Host = GatewayHost
 		req.Host = GatewayHost
+		q := req.URL.Query()
+		if q.Has("compress") {
+			q.Del("compress")
+			req.URL.RawQuery = q.Encode()
+		}
 	}
 	return g.link.RoundTrip(req)
 }
