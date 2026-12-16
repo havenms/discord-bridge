@@ -29,6 +29,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/mautrix-discord/pkg/commsync"
 	"go.mau.fi/mautrix-discord/pkg/connector/discorddb"
 	"go.mau.fi/mautrix-discord/pkg/discordid"
 	"go.mau.fi/mautrix-discord/pkg/msgconv"
@@ -64,7 +65,11 @@ func (d *DiscordConnector) Init(bridge *bridgev2.Bridge) {
 	d.attachmentCache = NewAttachmentCache()
 	d.MsgConv.CacheDirectMediaAttachment = d.attachmentCache.Insert
 	d.MsgConv.StickerPackURL = d.stickerPackURL
-	d.httpClient = d.Bridge.GetHTTPClientSettings().Compile()
+	// CommSync: emoji and sticker downloads go through the link on the
+	// request context (msgconv.ToMatrix puts it there); with none, they are
+	// refused.
+	d.httpClient = commsync.NewDownloadClient(60 * time.Second)
+	commsync.Prepare(bridge)
 }
 
 func (d *DiscordConnector) SetMaxFileSize(maxSize int64) {
@@ -87,6 +92,7 @@ func (d *DiscordConnector) Start(ctx context.Context) error {
 		log.Err(err).Msg("Failed to set up provisioning API, proceeding")
 		// Don't treat this error as fatal.
 	}
+	commsync.RegisterRoutes(d.Bridge)
 
 	return nil
 }

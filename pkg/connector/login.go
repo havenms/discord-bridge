@@ -18,7 +18,6 @@ package connector
 
 import (
 	"context"
-	"fmt"
 
 	"maunium.net/go/mautrix/bridgev2"
 )
@@ -32,21 +31,9 @@ func (d *DiscordConnector) GetLoginFlows() []bridgev2.LoginFlow {
 			Name:        msgFlowBrowserName.Message(),
 			Description: msgFlowBrowserDescription.Message(),
 		},
-		{
-			ID:          LoginFlowIDRemoteAuth,
-			Name:        msgFlowQRName.Message(),
-			Description: msgFlowQRDescription.Message(),
-		},
-		{
-			ID:          LoginFlowIDToken,
-			Name:        msgFlowTokenName.Message(),
-			Description: msgFlowTokenDescription.Message(),
-		},
-		{
-			ID:          LoginFlowIDMachine,
-			Name:        msgFlowMachineName.Message(),
-			Description: msgFlowMachineDescription.Message(),
-		},
+		// CommSync: the sign-in window on the person's computer is the only
+		// flow. The QR flow, the token paste, and the email and password
+		// flow would call Discord from the bridge host, so they are off.
 	}
 }
 
@@ -57,19 +44,8 @@ func (d *DiscordConnector) CreateLogin(ctx context.Context, user *bridgev2.User,
 	}
 
 	switch flowID {
-	case LoginFlowIDToken:
-		return &DiscordTokenLogin{DiscordGenericLogin: &login}, nil
-	case LoginFlowIDRemoteAuth:
-		return &DiscordRemoteAuthLogin{DiscordGenericLogin: &login}, nil
 	case LoginFlowIDBrowser:
 		return &DiscordBrowserLogin{DiscordGenericLogin: &login}, nil
-	case LoginFlowIDMachine:
-		mach, err := NewDiscordMachineLogin(ctx, &login)
-		if err != nil {
-			return nil, fmt.Errorf("failed to set up discord login machine: %w", err)
-		}
-
-		return mach, nil
 	default:
 		return nil, bridgev2.ErrInvalidLoginFlowID
 	}

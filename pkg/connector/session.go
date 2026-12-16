@@ -21,14 +21,20 @@ import (
 	"fmt"
 	"strings"
 
+	"net/http"
+	"time"
+
 	"github.com/bwmarrin/discordgo"
 	"github.com/rs/zerolog"
-	"go.mau.fi/util/exhttp"
 
-	"go.mau.fi/mautrix-discord/pkg/discordtransport"
+	"go.mau.fi/mautrix-discord/pkg/commsync"
 )
 
-func NewDiscordSession(ctx context.Context, settings exhttp.ClientSettings, token string) (*discordgo.Session, error) {
+// NewDiscordSession makes the session of a login. CommSync: every request
+// of the session, the gateway included, goes through link (pkg/commsync).
+// The program on the person's computer makes the TLS connection, so the
+// uTLS client of upstream (pkg/discordtransport) is not used.
+func NewDiscordSession(ctx context.Context, link http.RoundTripper, token string) (*discordgo.Session, error) {
 	log := zerolog.Ctx(ctx)
 
 	session, err := discordgo.New(token)
@@ -36,10 +42,8 @@ func NewDiscordSession(ctx context.Context, settings exhttp.ClientSettings, toke
 		return nil, fmt.Errorf("couldn't create discord session: %w", err)
 	}
 
-	// Cloak sessions regardless of proxy.
-	if err := discordtransport.ApplyToSession(session, settings); err != nil {
-		return nil, fmt.Errorf("couldn't apply TLS cloak to Discord session: %w", err)
-	}
+	session.Client = commsync.NewLinkClient(link, 20*time.Second)
+	session.GatewayHTTPClient = commsync.NewGatewayClient(link)
 
 	// Don't bother tracking things we don't care/support right now. Presences
 	// are especially expensive to track as they occur extremely frequently.

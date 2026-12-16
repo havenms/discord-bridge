@@ -41,6 +41,7 @@ import (
 	"maunium.net/go/mautrix/format"
 	"maunium.net/go/mautrix/id"
 
+	"go.mau.fi/mautrix-discord/pkg/commsync"
 	"go.mau.fi/mautrix-discord/pkg/discordid"
 	"go.mau.fi/mautrix-discord/pkg/router"
 )
@@ -75,6 +76,11 @@ func (mc *MessageConverter) ToMatrix(
 	ctx = context.WithValue(ctx, contextKeyIntent, intent)
 	ctx = context.WithValue(ctx, contextKeyPortal, portal)
 	ctx = context.WithValue(ctx, contextKeyDiscordClient, session)
+	// CommSync: the emoji and sticker downloads of the connector go through
+	// the link of the session's login.
+	if session != nil && session.Client != nil {
+		ctx = commsync.WithLink(ctx, session.Client.Transport)
+	}
 	if msg.Type == discordgo.MessageTypeThreadStarterMessage {
 		return &bridgev2.ConvertedMessage{}
 	}

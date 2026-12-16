@@ -1016,6 +1016,7 @@ func (d *DiscordClient) handleDiscordStateEvent(rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *discordgo.Disconnect:
 		d.gatewayReady.Store(false)
+		d.noteSocketDown()
 		d.UserLogin.Log.Warn().Msg("Disconnected from Discord gateway, waiting for discordgo to reconnect")
 		if d.HasToken() {
 			d.UserLogin.BridgeState.Send(status.BridgeState{
@@ -1025,6 +1026,7 @@ func (d *DiscordClient) handleDiscordStateEvent(rawEvt any) {
 		}
 	case *discordgo.Resumed:
 		d.gatewayReady.Store(true)
+		d.noteSocketUp()
 	case *discordgo.ReadySupplemental:
 		log.Info().
 			Int("n_lazy_private_channels", len(evt.LazyPrivateChannels)).
@@ -1032,6 +1034,7 @@ func (d *DiscordClient) handleDiscordStateEvent(rawEvt any) {
 	case *discordgo.Ready:
 		d.gatewayReady.Store(true)
 		readiedBefore := d.seenReady.Swap(true)
+		defer d.noteSocketUp()
 
 		if evt.AuthToken != "" {
 			d.saveRefreshedToken(ctx, evt.AuthToken)

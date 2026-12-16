@@ -65,7 +65,7 @@ type SendAttempt struct {
 	RecipientRelationshipType *discordgo.RelationshipType
 }
 
-func (d *DiscordClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
+func (d *DiscordClient) handleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
 	if !d.IsLoggedIn() {
 		return nil, bridgev2.ErrNotLoggedIn
 	}

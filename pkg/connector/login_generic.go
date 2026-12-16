@@ -27,6 +27,7 @@ import (
 
 	"go.mau.fi/util/l10n"
 
+	"go.mau.fi/mautrix-discord/pkg/commsync"
 	"go.mau.fi/mautrix-discord/pkg/discordid"
 )
 
@@ -48,13 +49,17 @@ type DiscordGenericLogin struct {
 	DiscordUser *discordgo.User
 }
 
-func (dl *DiscordGenericLogin) FinalizeCreatingLogin(ctx context.Context, token string) (*bridgev2.UserLogin, error) {
+// FinalizeCreatingLogin checks the token and makes the login. CommSync:
+// linkLogin is the CommSync Link credential of the sign-in; every request,
+// the @me check included, goes through the link with it. An empty value
+// refuses every request (the flows other than the sign-in window).
+func (dl *DiscordGenericLogin) FinalizeCreatingLogin(ctx context.Context, token, linkLogin string) (*bridgev2.UserLogin, error) {
 	log := zerolog.Ctx(ctx).With().Str("action", "finalize login").Logger()
 
 	// TODO we don't need an entire discordgo session for this as we're just
 	// interested in /users/@me
 	log.Info().Msg("Creating initial session with provided token")
-	session, err := NewDiscordSession(ctx, dl.connector.Bridge.GetHTTPClientSettings(), token)
+	session, err := NewDiscordSession(ctx, commsync.LinkTransport(dl.connector.Config.LinkGatewayURL, linkLogin), token)
 	if err != nil {
 		return nil, fmt.Errorf("couldn't create discord session: %w", err)
 	}
@@ -69,12 +74,17 @@ func (dl *DiscordGenericLogin) FinalizeCreatingLogin(ctx context.Context, token 
 
 	log.Info().Msg("Requesting @me with provided token")
 	self, err := session.User("@me")
-	if err != nil {
+	if linkErr := commsync.LinkUnavailable(err); linkErr != nil {
+		return nil, linkErr
+	} else if err != nil {
 		return nil, userVisibleLoginError(ctx, fmt.Errorf("couldn't request self user (bad credentials?): %w", err))
 	}
 	dl.DiscordUser = self
 
 	log.Info().Msg("Fetched @me")
+	if err = commsync.CheckLoginInUse(ctx, dl.connector.Bridge, discordid.MakeUserLoginID(self.ID), dl.User); err != nil {
+		return nil, err
+	}
 	ul, err := dl.User.NewLogin(ctx, &database.UserLogin{
 		ID: discordid.MakeUserLoginID(self.ID),
 		// (This will lack an avatar. Don't want to block login finalization on
@@ -84,6 +94,7 @@ func (dl *DiscordGenericLogin) FinalizeCreatingLogin(ctx context.Context, token 
 		Metadata: &discordid.UserLoginMetadata{
 			Token:            token,
 			HeartbeatSession: session.HeartbeatSession,
+			LinkLogin:        linkLogin,
 		},
 	}, &bridgev2.NewLoginParams{
 		DeleteOnConflict: true,

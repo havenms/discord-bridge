@@ -22,6 +22,8 @@ import (
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
+
+	"go.mau.fi/mautrix-discord/pkg/commsync"
 )
 
 const LoginFlowIDBrowser = "token"
@@ -73,6 +75,9 @@ func (dl *DiscordBrowserLogin) Start(ctx context.Context) (*bridgev2.LoginStep, 
 func (dl *DiscordBrowserLogin) SubmitCookies(ctx context.Context, cookies map[string]string) (*bridgev2.LoginStep, error) {
 	log := zerolog.Ctx(ctx)
 
+	// CommSync: the link credential comes with the answer of the sign-in
+	// window; it never reaches Discord.
+	linkLogin := commsync.TakeLinkLogin(cookies)
 	token := cookies["token"]
 	if token == "" {
 		log.Error().Msg("Received empty token")
@@ -80,9 +85,9 @@ func (dl *DiscordBrowserLogin) SubmitCookies(ctx context.Context, cookies map[st
 	}
 	log.Debug().Msg("Logging in with submitted cookie")
 
-	ul, err := dl.FinalizeCreatingLogin(ctx, token)
+	ul, err := dl.FinalizeCreatingLogin(ctx, token, linkLogin)
 	if err != nil {
-		return nil, fmt.Errorf("couldn't log in via browser: %w", err)
+		return nil, commsync.LoginError(err, "couldn't log in via browser")
 	}
 
 	return &bridgev2.LoginStep{

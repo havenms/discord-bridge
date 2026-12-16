@@ -41,6 +41,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/event"
 
+	"go.mau.fi/mautrix-discord/pkg/commsync"
 	"go.mau.fi/mautrix-discord/pkg/discordauth"
 	"go.mau.fi/mautrix-discord/pkg/discordid"
 )
@@ -50,6 +51,9 @@ type DiscordClient struct {
 	UserLogin  *bridgev2.UserLogin
 	Session    *discordgo.Session
 	httpClient *http.Client
+
+	// commsync is the link and the catch-up of the login (commsync.go).
+	commsync commsyncState
 
 	stopConnecting atomic.Pointer[context.CancelFunc]
 	gatewayReady   atomic.Bool
@@ -96,13 +100,14 @@ type DiscordClient struct {
 func (d *DiscordConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
 	meta := login.Metadata.(*discordid.UserLoginMetadata)
 
+	link := d.linkOf(meta)
 	var session *discordgo.Session
 	if meta.Token == "" {
 		login.Log.Warn().Msg("Login has no token, not setting up a session")
 		// Session on the UserLogin will be nil.
 	} else {
 		var err error
-		session, err = NewDiscordSession(ctx, d.Bridge.GetHTTPClientSettings(), meta.Token)
+		session, err = NewDiscordSession(ctx, link.Transport, meta.Token)
 		if err != nil {
 			return err
 		}
@@ -112,9 +117,8 @@ func (d *DiscordConnector) LoadUserLogin(ctx context.Context, login *bridgev2.Us
 		connector: d,
 		UserLogin: login,
 		Session:   session,
-		// This HTTP client is quickly overridden by a proxied version (when
-		// one is configured).
-		httpClient:      d.Bridge.GetHTTPClientSettings().Compile(),
+		// CommSync: avatars and icons go through the link of the login.
+		httpClient:      commsync.NewLinkClient(link.Transport, 60*time.Second),
 		userCache:       NewUserCache(session),
 		guildSettings:   make(map[string]*discordgo.UserGuildSettings),
 		readStates:      make(map[string]*discordgo.ReadState),
@@ -123,6 +127,7 @@ func (d *DiscordConnector) LoadUserLogin(ctx context.Context, login *bridgev2.Us
 		channelEvents:   make(map[string][]any),
 	}
 	login.Client = &cl
+	cl.initCommSync(link)
 
 	if session != nil {
 		session.RESTResponseHook = cl.tapDiscordRESTResponse
@@ -178,6 +183,7 @@ func (d *DiscordClient) Connect(ctx context.Context) {
 	d.Session.HeartbeatSession = meta.HeartbeatSession
 
 	d.markedOpened = make(map[string]time.Time)
+	d.startCommSync()
 
 	d.connectRetrying(context.WithoutCancel(ctx), 0, nil)
 }
@@ -249,10 +255,10 @@ func (d *DiscordClient) sendCurrentState(ctx context.Context) {
 		return
 	}
 
-	d.UserLogin.BridgeState.Send(status.BridgeState{
+	d.UserLogin.BridgeState.Send(d.fillCommSyncState(status.BridgeState{
 		StateEvent: status.StateConnected,
 		Info:       info,
-	})
+	}))
 }
 
 const (
@@ -330,6 +336,9 @@ func (d *DiscordClient) connectRetrying(ctx context.Context, retryCount int, pre
 			select {
 			case <-time.After(sleepDuration):
 				d.connectRetrying(ctx, retryCount+1, &cancel)
+			case <-d.linkWake():
+				// CommSync: the computer came online; try now.
+				d.connectRetrying(ctx, 0, &cancel)
 			case <-retryCtx.Done():
 				log.Debug().Msg("Was told to stop connecting")
 			}
@@ -360,6 +369,8 @@ func (d *DiscordClient) connectRetrying(ctx context.Context, retryCount int, pre
 			//
 			// Don't retry.
 			d.tokenInvalidated(ctx, "when connecting")
+		} else if d.handleLinkConnectError(err) {
+			retryAfterDelay()
 		} else {
 			d.UserLogin.BridgeState.Send(status.BridgeState{
 				StateEvent: status.StateTransientDisconnect,
@@ -637,6 +648,7 @@ func (d *DiscordClient) Disconnect() {
 		(*stopConnecting)()
 	}
 	d.gatewayReady.Store(false)
+	d.stopCommSync()
 	d.UserLogin.Log.Info().Msg("Disconnecting session")
 	if d.Session != nil {
 		d.Session.Close()

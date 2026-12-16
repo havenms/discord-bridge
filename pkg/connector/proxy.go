@@ -30,8 +30,10 @@ import (
 )
 
 // proxyConfigured reports whether any proxy (static or dynamic) is configured.
+// proxyConfigured is always false in CommSync: CommSync Link is the only
+// way out to Discord, so a proxy is never used.
 func (d *DiscordConnector) proxyConfigured() bool {
-	return d.Bridge.Config.Proxy.IsConfigured()
+	return false
 }
 
 func (d *DiscordConnector) SupportsProxy() {}

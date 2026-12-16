@@ -41,6 +41,13 @@ type UserLoginMetadata struct {
 	Token            string                     `json:"token"`
 	HeartbeatSession discordgo.HeartbeatSession `json:"heartbeat_session"`
 	BridgedGuildIDs  map[string]bool            `json:"bridged_guild_ids,omitempty"`
+
+	// LinkLogin is the CommSync Link credential of the sign-in. Every
+	// Discord request of the login goes through the link with it.
+	LinkLogin string `json:"commsync_link_login,omitempty"`
+	// CommSyncSyncedUntilMS is the catch-up watermark (pkg/commsync): the
+	// start time of the last pass that read every changed DM in full.
+	CommSyncSyncedUntilMS int64 `json:"commsync_synced_until_ms,omitempty"`
 }
 
 var _ database.MetaMerger = (*UserLoginMetadata)(nil)
@@ -54,6 +61,13 @@ func (ulm *UserLoginMetadata) CopyFrom(incoming any) {
 	if incomingMeta.Token != "" {
 		ulm.Token = incomingMeta.Token
 	}
+	// A new sign-in brings a new link credential. The watermark of the
+	// existing login stays, so the first pass after the sign-in reads
+	// everything since the old session last synced in full.
+	if incomingMeta.LinkLogin != "" {
+		ulm.LinkLogin = incomingMeta.LinkLogin
+	}
+	ulm.CommSyncSyncedUntilMS = max(ulm.CommSyncSyncedUntilMS, incomingMeta.CommSyncSyncedUntilMS)
 	ulm.HeartbeatSession = discordgo.NewHeartbeatSession()
 
 	// Retain the BridgedGuildIDs from the existing login.

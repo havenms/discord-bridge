@@ -25,6 +25,8 @@ import (
 	"github.com/bwmarrin/discordgo"
 	up "go.mau.fi/util/configupgrade"
 	"gopkg.in/yaml.v3"
+
+	"go.mau.fi/mautrix-discord/pkg/commsync"
 )
 
 //go:embed example-config.yaml
@@ -71,6 +73,11 @@ type Config struct {
 
 	ReportScrubbedAccountStanding bool `yaml:"report_scrubbed_account_standing"`
 
+	// LinkGatewayURL is the CommSync Link gateway. Every Discord request of
+	// a login goes through it (pkg/commsync). An empty value refuses every
+	// Discord request.
+	LinkGatewayURL string `yaml:"link_gateway_url"`
+
 	channelNameTemplate *template.Template `yaml:"-"`
 }
 
@@ -79,6 +86,10 @@ type umConfig Config
 func (c *Config) UnmarshalYAML(node *yaml.Node) error {
 	err := node.Decode((*umConfig)(c))
 	if err != nil {
+		return err
+	}
+
+	if err = commsync.ValidateGatewayURL(c.LinkGatewayURL); err != nil {
 		return err
 	}
 
@@ -174,6 +185,7 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Bool, "proxy_login_machine")
 	helper.Copy(up.Bool, "proxy_login_remoteauth")
 	helper.Copy(up.Bool, "report_scrubbed_account_standing")
+	helper.Copy(up.Str, "link_gateway_url")
 }
 
 func (d *DiscordConnector) GetConfig() (example string, data any, upgrader up.Upgrader) {

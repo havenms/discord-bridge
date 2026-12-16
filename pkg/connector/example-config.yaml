@@ -94,3 +94,8 @@ proxy_direct_media: false
 # message content, or attachment data are never incorporated into the reported
 # information.
 report_scrubbed_account_standing: false
+
+# CommSync: the CommSync Link gateway. Every Discord request of a login goes
+# through it, and a program on the person's own computer makes it. An empty
+# value refuses every Discord request.
+link_gateway_url: ""

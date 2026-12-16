@@ -8,6 +8,7 @@ require (
 	github.com/bwmarrin/discordgo v0.27.0
 	github.com/coder/websocket v1.8.15
 	github.com/google/uuid v1.6.0
+	github.com/havenms/bridge-linktransport v0.2.0
 	github.com/imroc/req/v3 v3.57.0
 	github.com/refraction-networking/utls v1.8.2
 	github.com/rs/zerolog v1.35.1
