@@ -54,6 +54,10 @@ type DiscordClient struct {
 
 	// commsync is the link and the catch-up of the login (commsync.go).
 	commsync commsyncState
+	// loginMetaLock guards each change of the login and its Save
+	// (saveLogin in commsync.go): the catch-up and the gateway handlers
+	// write the same metadata.
+	loginMetaLock sync.Mutex
 
 	stopConnecting atomic.Pointer[context.CancelFunc]
 	gatewayReady   atomic.Bool
@@ -287,22 +291,25 @@ func (d *DiscordClient) tokenInvalidated(ctx context.Context, circumstance strin
 
 	// Empty out the token.
 	log.Debug().Msg("Emptying token")
-	meta := d.UserLogin.Metadata.(*discordid.UserLoginMetadata)
-	meta.Token = ""
-	if err := d.UserLogin.Save(ctx); err != nil {
+	if err := d.saveLogin(ctx, func() bool {
+		d.userLoginMetadata().Token = ""
+		return true
+	}); err != nil {
 		log.Err(err).Msg("Failed to save user login in order to invalidate session")
 	}
 }
 
 func (d *DiscordClient) saveRefreshedToken(ctx context.Context, token string) {
-	meta := d.userLoginMetadata()
-	if meta.Token == token {
-		return
-	}
 	log := zerolog.Ctx(ctx)
-	log.Info().Msg("Discord sent a refreshed token in READY, saving it")
-	meta.Token = token
-	if err := d.UserLogin.Save(ctx); err != nil {
+	if err := d.saveLogin(ctx, func() bool {
+		meta := d.userLoginMetadata()
+		if meta.Token == token {
+			return false
+		}
+		log.Info().Msg("Discord sent a refreshed token in READY, saving it")
+		meta.Token = token
+		return true
+	}); err != nil {
 		log.Err(err).Msg("Failed to save refreshed token")
 	}
 }
@@ -1383,19 +1390,18 @@ func (d *DiscordClient) syncRemoteProfile(ctx context.Context) bool {
 	}
 
 	profile := makeRemoteProfile(me, ghost)
-	if d.UserLogin.RemoteName != remoteName {
-		d.UserLogin.RemoteName = remoteName
-		changed = true
-	}
-	if d.UserLogin.RemoteProfile != profile {
-		d.UserLogin.RemoteProfile = profile
-		changed = true
-	}
-
-	if changed {
-		if err := d.UserLogin.Save(ctx); err != nil {
-			log.Err(err).Msg("Failed to save UserLogin while updating remote profile")
+	if err := d.saveLogin(ctx, func() bool {
+		if d.UserLogin.RemoteName != remoteName {
+			d.UserLogin.RemoteName = remoteName
+			changed = true
 		}
+		if d.UserLogin.RemoteProfile != profile {
+			d.UserLogin.RemoteProfile = profile
+			changed = true
+		}
+		return changed
+	}); err != nil {
+		log.Err(err).Msg("Failed to save UserLogin while updating remote profile")
 	}
 	return changed
 	// NOTE: For clients to immediately get the new remote profile, you need to

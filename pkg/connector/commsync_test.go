@@ -65,6 +65,41 @@ func TestCatchUpErrorMarksAnExpiredToken(t *testing.T) {
 	}
 }
 
+func TestChatErrorMarksTheErrorsOfOneChat(t *testing.T) {
+	coded := func(status, code int) error {
+		return &discordgo.RESTError{
+			Response: &http.Response{StatusCode: status},
+			Message:  &discordgo.APIErrorMessage{Code: code},
+		}
+	}
+	for _, code := range []int{
+		discordgo.ErrCodeMissingPermissions,
+		discordgo.ErrCodeMissingAccess,
+		discordgo.ErrCodeUnknownChannel,
+		errCodeMissingAgeGatedAccess,
+	} {
+		err := chatError(coded(http.StatusForbidden, code))
+		if !errors.Is(err, commsync.ErrChat) || errors.Is(err, commsync.ErrSessionExpired) {
+			t.Fatalf("code %d: got %v; want an error of one chat", code, err)
+		}
+	}
+	// The upstream fetch wraps a REST error in a message status.
+	wrapped := wrapRejection(coded(http.StatusForbidden, discordgo.ErrCodeMissingPermissions), "", "")
+	if !errors.Is(chatError(wrapped), commsync.ErrChat) {
+		t.Fatal("a wrapped Missing Permissions is not an error of one chat")
+	}
+	// An expired token, a rate limit, and a link error concern the login.
+	if err := chatError(coded(http.StatusUnauthorized, 0)); !errors.Is(err, commsync.ErrSessionExpired) || errors.Is(err, commsync.ErrChat) {
+		t.Fatalf("a 401: got %v", err)
+	}
+	if err := chatError(coded(http.StatusTooManyRequests, 0)); errors.Is(err, commsync.ErrChat) {
+		t.Fatalf("a 429: got %v", err)
+	}
+	if chatError(nil) != nil {
+		t.Fatal("no error became an error")
+	}
+}
+
 func TestOnlyTheSignInWindowFlow(t *testing.T) {
 	flows := (&DiscordConnector{}).GetLoginFlows()
 	if len(flows) != 1 || flows[0].ID != LoginFlowIDBrowser {

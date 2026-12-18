@@ -39,6 +39,13 @@ package commsync
 //     goes on with the chats that it did not finish.
 //  5. One pass runs at a time for each login. A trigger during a pass queues
 //     one more pass.
+//  6. An error of one chat (ErrChat: Discord refused that conversation, or
+//     it has no room yet) never stops the other chats. The pass reads every
+//     other chat, keeps the failed chat for the next run, and runs again
+//     after RetrySoon. A chat that fails in ChatFailureLimit runs in a row
+//     is left out with a warning and a health counter, so the watermark can
+//     move. A pass that has not finished after ResumeMaxAge lists the chats
+//     again from the same watermark.
 //
 // Only two limits are honest: Discord no longer holds a message, or the
 // session expired. An expired session reports bad credentials (the person
@@ -54,6 +61,7 @@ package commsync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -78,6 +86,16 @@ const (
 	// HistoryAge is the age above which a message that a pass brings is
 	// history: CommSync files it with no badge, no push, and no AI run.
 	HistoryAge = 6 * time.Hour
+	// ChatFailureLimit is how many runs in a row one chat may fail with an
+	// error of its own (ErrChat) before a pass leaves it out.
+	ChatFailureLimit = 3
+	// RetrySoon is the wait before the next run when a run kept chats that
+	// failed with an error of their own.
+	RetrySoon = time.Minute
+	// ResumeMaxAge is the age at which a pass that has not finished lists
+	// the chats again. The watermark did not move, so the new list starts
+	// at the same point and misses nothing.
+	ResumeMaxAge = time.Hour
 
 	// HistoryContentKey marks a message that CommSync files as history.
 	HistoryContentKey = "com.commsync.history"
@@ -97,6 +115,16 @@ var ErrSessionExpired = errors.New("the Discord session expired")
 
 // ErrNotReady is the error of a pass that found no live session to read with.
 var ErrNotReady = errors.New("the login has no live connection to Discord")
+
+// ErrChat marks an error of one chat: Discord answered for that
+// conversation only (the person can no longer read it), or the chat has no
+// room. Any other error is an error of the whole login (the link, a rate
+// limit, the network), and the pass stops at it.
+var ErrChat = errors.New("an error of one chat")
+
+// ErrNoRoom is the error of a changed chat that has no room. The catch-up
+// cannot queue its messages yet.
+var ErrNoRoom = fmt.Errorf("%w: the chat has no room", ErrChat)
 
 // Chat is one chat that changed since the watermark.
 type Chat struct {
@@ -168,6 +196,9 @@ type Incoming struct {
 	// resume is the pass that the last run did not finish. Only the loop
 	// goroutine reads and writes it.
 	resume *pass
+	// failures counts the runs in a row in which each chat failed with an
+	// error of its own. Only the loop goroutine reads and writes it.
+	failures map[networkid.PortalKey]int
 
 	health incomingHealth
 }
@@ -264,7 +295,12 @@ func (in *Incoming) loop(ctx context.Context, kick chan string, done chan struct
 			default:
 			}
 		}
-		timer.Reset(SafetyTimer)
+		if errors.Is(err, ErrChat) {
+			// Chats with an error of their own wait: try them again soon.
+			timer.Reset(RetrySoon)
+		} else {
+			timer.Reset(SafetyTimer)
+		}
 	}
 }
 
@@ -277,6 +313,13 @@ func (in *Incoming) Run(ctx context.Context, reason string) error {
 	log := in.log.With().Str("reason", reason).Logger()
 	ctx = log.WithContext(ctx)
 	p := in.resume
+	if p != nil && in.now().Sub(p.start) > ResumeMaxAge {
+		// The list is old: chats that changed since then are not on it.
+		// The watermark did not move, so a new list misses nothing.
+		log.Debug().Time("pass_start", p.start).Msg("The unfinished catch-up pass is old; listing the chats again")
+		in.resume = nil
+		p = nil
+	}
 	if p == nil {
 		start := in.now()
 		watermark := in.src.Watermark()
@@ -293,23 +336,53 @@ func (in *Incoming) Run(ctx context.Context, reason string) error {
 		in.resume = p
 		log.Debug().Time("since", since).Int("chats", len(chats)).Msg("Catch-up pass started")
 	}
-	queued, missed := 0, 0
-	for len(p.chats) > 0 {
-		q, m, err := in.catchUpChat(ctx, p, p.chats[0])
+	if in.failures == nil {
+		in.failures = map[networkid.PortalKey]int{}
+	}
+	queued, missed, skipped := 0, 0, 0
+	// kept are the chats that failed with an error of their own in this run.
+	var kept []Chat
+	var chatErr error
+	for i, chat := range p.chats {
+		q, m, err := in.catchUpChat(ctx, p, chat)
 		queued += q
 		missed += m
-		if err != nil {
+		if err == nil {
+			delete(in.failures, chat.Key)
+			continue
+		}
+		if !errors.Is(err, ErrChat) {
+			// An error of the whole login: the next run goes on with this
+			// chat, the chats after it, and the chats kept before it.
+			p.chats = append(kept, p.chats[i:]...)
 			in.addMissed(ctx, missed)
+			in.addSkipped(ctx, skipped)
 			return in.fail(ctx, err)
 		}
-		p.chats = p.chats[1:]
+		in.failures[chat.Key]++
+		if in.failures[chat.Key] >= ChatFailureLimit {
+			log.Warn().Err(err).Str("portal_id", string(chat.Key.ID)).Int("failures", in.failures[chat.Key]).
+				Msg("A chat failed in every recent catch-up run; this pass leaves it out")
+			delete(in.failures, chat.Key)
+			skipped++
+			continue
+		}
+		log.Debug().Err(err).Str("portal_id", string(chat.Key.ID)).Msg("A chat failed; the next run tries it again")
+		kept = append(kept, chat)
+		chatErr = err
 	}
+	in.addMissed(ctx, missed)
+	in.addSkipped(ctx, skipped)
+	if len(kept) > 0 {
+		// The watermark waits for the kept chats.
+		p.chats = kept
+		return fmt.Errorf("%d chats kept for the next run: %w", len(kept), chatErr)
+	}
+	p.chats = nil
 	if err := in.src.SaveWatermark(ctx, p.start); err != nil {
-		in.addMissed(ctx, missed)
 		return err
 	}
 	in.resume = nil
-	in.addMissed(ctx, missed)
 	if queued > 0 {
 		log.Info().Int("queued", queued).Int("missed_by_stream", missed).Time("watermark", p.start).Msg("Catch-up pass brought messages that the bridge did not have")
 	}
@@ -323,6 +396,15 @@ func (in *Incoming) fail(ctx context.Context, err error) error {
 		in.src.SessionExpired(ctx, err)
 	}
 	return err
+}
+
+// addSkipped records chats that a pass left out after ChatFailureLimit runs.
+func (in *Incoming) addSkipped(ctx context.Context, n int) {
+	if n == 0 {
+		return
+	}
+	in.health.addSkipped(n, in.now())
+	in.src.HealthChanged(ctx)
 }
 
 func (in *Incoming) addMissed(ctx context.Context, n int) {
@@ -411,6 +493,8 @@ type incomingHealth struct {
 	streamUpSince  time.Time
 	missedByStream int
 	lastMissedAt   time.Time
+	skippedChats   int
+	lastSkippedAt  time.Time
 }
 
 func (h *incomingHealth) streamUp(now time.Time) {
@@ -442,14 +526,28 @@ func (h *incomingHealth) addMissed(n int, now time.Time) {
 	h.lastMissedAt = now
 }
 
+func (h *incomingHealth) addSkipped(n int, now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.skippedChats += n
+	h.lastSkippedAt = now
+}
+
 func (h *incomingHealth) info() map[string]any {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.missedByStream == 0 {
+	if h.missedByStream == 0 && h.skippedChats == 0 {
 		return nil
 	}
-	return map[string]any{IncomingStateKey: map[string]any{
-		"missed_by_stream": h.missedByStream,
-		"last_missed_at":   h.lastMissedAt.UnixMilli(),
-	}}
+	info := map[string]any{}
+	if h.missedByStream > 0 {
+		info["missed_by_stream"] = h.missedByStream
+		info["last_missed_at"] = h.lastMissedAt.UnixMilli()
+	}
+	if h.skippedChats > 0 {
+		// Chats that a pass left out after ChatFailureLimit runs.
+		info["skipped_chats"] = h.skippedChats
+		info["last_skipped_at"] = h.lastSkippedAt.UnixMilli()
+	}
+	return map[string]any{IncomingStateKey: info}
 }

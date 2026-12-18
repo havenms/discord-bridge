@@ -21,6 +21,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -149,6 +150,20 @@ func (d *DiscordClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.M
 	return resp, commsync.WrapSendError(err)
 }
 
+// saveLogin changes the login and saves it under loginMetaLock. The
+// catch-up goroutine and the gateway handlers both change the login
+// metadata, and Save marshals all of it, so every change and every Save
+// takes the same lock. change reports whether it changed anything; nothing
+// changed means no Save.
+func (d *DiscordClient) saveLogin(ctx context.Context, change func() bool) error {
+	d.loginMetaLock.Lock()
+	defer d.loginMetaLock.Unlock()
+	if !change() {
+		return nil
+	}
+	return d.UserLogin.Save(ctx)
+}
+
 // discordCatchUp is the catch-up source of a Discord login.
 type discordCatchUp struct{ d *DiscordClient }
 
@@ -159,7 +174,9 @@ func (c discordCatchUp) Ready() bool {
 }
 
 func (c discordCatchUp) Watermark() time.Time {
+	c.d.loginMetaLock.Lock()
 	ms := c.d.userLoginMetadata().CommSyncSyncedUntilMS
+	c.d.loginMetaLock.Unlock()
 	if ms == 0 {
 		return time.Time{}
 	}
@@ -167,8 +184,10 @@ func (c discordCatchUp) Watermark() time.Time {
 }
 
 func (c discordCatchUp) SaveWatermark(ctx context.Context, at time.Time) error {
-	c.d.userLoginMetadata().CommSyncSyncedUntilMS = at.UnixMilli()
-	return c.d.UserLogin.Save(ctx)
+	return c.d.saveLogin(ctx, func() bool {
+		c.d.userLoginMetadata().CommSyncSyncedUntilMS = at.UnixMilli()
+		return true
+	})
 }
 
 func (c discordCatchUp) SessionExpired(ctx context.Context, err error) {
@@ -191,6 +210,31 @@ func catchUpError(err error) error {
 		return errors.Join(commsync.ErrSessionExpired, err)
 	}
 	return err
+}
+
+// chatErrorCodes are the Discord answers that concern one conversation
+// only: Discord deleted it, or the person can no longer read it. The
+// upstream history fetch turns some of them into an empty page already.
+var chatErrorCodes = map[int]bool{
+	discordgo.ErrCodeUnknownChannel:                                   true,
+	discordgo.ErrCodeMissingAccess:                                    true,
+	discordgo.ErrCodeMissingPermissions:                               true,
+	errCodeMissingAgeGatedAccess:                                      true,
+	discordgo.ErrCodeCannotReplyWithoutPermissionToReadMessageHistory: true,
+}
+
+// chatError is catchUpError for a request about one chat. A Discord answer
+// that concerns that chat only is marked commsync.ErrChat, so one chat that
+// keeps failing never stops the catch-up of the others.
+func chatError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var restErr *discordgo.RESTError
+	if errors.As(err, &restErr) && restErr.Message != nil && chatErrorCodes[restErr.Message.Code] {
+		return fmt.Errorf("%w: %w", commsync.ErrChat, err)
+	}
+	return catchUpError(err)
 }
 
 // changedDMs is every DM and group DM of chans whose newest message is at
@@ -247,12 +291,17 @@ func (c discordCatchUp) ChangedChats(ctx context.Context, since time.Time) ([]co
 const catchUpPageSize = 100
 
 // MessagesBefore reads one page of a DM, newest first, through the upstream
-// history fetch. An empty cursor is the newest page.
+// history fetch. An empty cursor is the newest page. A chat with no room
+// fails with commsync.ErrNoRoom, so the pass keeps it for the next run and
+// the watermark does not pass its messages.
 func (c discordCatchUp) MessagesBefore(ctx context.Context, chat commsync.Chat, cursor string) (commsync.Page, error) {
 	d := c.d
 	portal, err := d.connector.Bridge.GetExistingPortalByKey(ctx, chat.Key)
-	if err != nil || portal == nil {
+	if err != nil {
 		return commsync.Page{}, err
+	}
+	if portal == nil || portal.MXID == "" {
+		return commsync.Page{}, commsync.ErrNoRoom
 	}
 	resp, err := d.FetchMessages(ctx, bridgev2.FetchMessagesParams{
 		Portal: portal,
@@ -260,7 +309,7 @@ func (c discordCatchUp) MessagesBefore(ctx context.Context, chat commsync.Chat, 
 		Count:  catchUpPageSize,
 	})
 	if err != nil || resp == nil {
-		return commsync.Page{}, catchUpError(err)
+		return commsync.Page{}, chatError(err)
 	}
 	page := commsync.Page{HasMore: resp.HasMore, Next: string(resp.Cursor)}
 	for i := len(resp.Messages) - 1; i >= 0; i-- {

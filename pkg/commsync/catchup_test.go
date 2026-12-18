@@ -442,3 +442,164 @@ func TestLinkWatchWakesAndTriggers(t *testing.T) {
 		t.Fatal("retry wait")
 	}
 }
+
+// TestOneFailingChatNeverBlocksThePass: Discord refuses one chat every
+// time (a group DM that the person can no longer read). The other chats
+// arrive at once. The failing chat is tried in the next runs, then left
+// out with a health counter, and the watermark moves.
+func TestOneFailingChatNeverBlocksThePass(t *testing.T) {
+	noPace(t)
+	f := newFakeDiscord()
+	c := &clock{now: time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)}
+	in := newIncoming(f, c)
+	f.watermark = c.get()
+	c.add(time.Hour)
+	f.deliver(chatID(0), "gone-1", c.get(), false)
+	f.deliver(chatID(1), "ok-1", c.get(), false)
+	f.deliver(chatID(2), "ok-2", c.get(), false)
+	c.add(time.Hour)
+	refused := fmt.Errorf("%w: 50013 Missing Permissions", ErrChat)
+	f.failOn = func(chat networkid.PortalID, _ string) error {
+		if chat == chatID(0) {
+			return refused
+		}
+		return nil
+	}
+	watermark := f.Watermark()
+	passStart := c.get()
+	for run := 1; run < ChatFailureLimit; run++ {
+		err := in.Run(context.Background(), ReasonTimer)
+		if !errors.Is(err, ErrChat) {
+			t.Fatalf("run %d: got %v; want the chat error", run, err)
+		}
+		if f.db["ok-1"] != 1 || f.db["ok-2"] != 1 {
+			t.Fatalf("run %d: the other chats did not arrive: %v", run, f.db)
+		}
+		if !f.Watermark().Equal(watermark) {
+			t.Fatalf("run %d: the watermark moved past a chat that failed", run)
+		}
+		if len(in.resume.chats) != 1 || in.resume.chats[0].Key.ID != chatID(0) {
+			t.Fatalf("run %d: kept %v; want the failing chat only", run, in.resume.chats)
+		}
+		c.add(RetrySoon)
+	}
+	// The last allowed failure: the pass leaves the chat out and finishes.
+	if err := in.Run(context.Background(), ReasonTimer); err != nil {
+		t.Fatal(err)
+	}
+	if !f.Watermark().Equal(passStart) || in.resume != nil {
+		t.Fatalf("watermark %v; want %v", f.Watermark(), passStart)
+	}
+	info, _ := in.Info()[IncomingStateKey].(map[string]any)
+	if info["skipped_chats"] != 1 || f.health == 0 {
+		t.Fatalf("info %v, health %d", in.Info(), f.health)
+	}
+	if f.passes != 1 {
+		t.Fatalf("listed %d times; the runs must go on with one list", f.passes)
+	}
+	for id, n := range f.db {
+		if n != 1 {
+			t.Errorf("%s: held %d times", id, n)
+		}
+	}
+}
+
+// TestALinkErrorKeepsEveryChat: an error of the whole login stops the pass
+// and keeps the failed chat with the rest. It never counts as a failure
+// of that chat.
+func TestALinkErrorKeepsEveryChat(t *testing.T) {
+	noPace(t)
+	f := newFakeDiscord()
+	c := &clock{now: time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)}
+	in := newIncoming(f, c)
+	f.watermark = c.get()
+	c.add(time.Hour)
+	for i := 0; i < 4; i++ {
+		f.deliver(chatID(i), fmt.Sprintf("m-%d", i), c.get().Add(time.Duration(i)*time.Minute), false)
+	}
+	c.add(time.Hour)
+	offline := true
+	f.failOn = func(chat networkid.PortalID, _ string) error {
+		if offline && chat == chatID(1) {
+			return &linktransport.Error{Code: linktransport.CodeDeviceOffline}
+		}
+		return nil
+	}
+	for run := 0; run < ChatFailureLimit+1; run++ {
+		if err := in.Run(context.Background(), ReasonOnline); !IsNotSentLinkError(err) {
+			t.Fatalf("got %v; want the link error", err)
+		}
+	}
+	offline = false
+	if err := in.Run(context.Background(), ReasonOnline); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if id := networkid.MessageID(fmt.Sprintf("m-%d", i)); f.db[id] != 1 {
+			t.Errorf("%s: held %d times; want once", id, f.db[id])
+		}
+	}
+	if info := in.Info(); info != nil {
+		t.Fatalf("a link error left a chat out: %v", info)
+	}
+}
+
+// TestAChatWithNoRoomKeepsTheWatermark: a new chat has no room at the
+// first run (a cold bridge). The watermark waits until the room exists.
+func TestAChatWithNoRoomKeepsTheWatermark(t *testing.T) {
+	noPace(t)
+	f := newFakeDiscord()
+	c := &clock{now: time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)}
+	in := newIncoming(f, c)
+	f.watermark = c.get()
+	c.add(time.Hour)
+	f.deliver(chatID(5), "first", c.get(), false)
+	c.add(time.Hour)
+	noRoom := true
+	f.failOn = func(chat networkid.PortalID, _ string) error {
+		if noRoom {
+			return ErrNoRoom
+		}
+		return nil
+	}
+	if err := in.Run(context.Background(), ReasonOnline); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("got %v", err)
+	}
+	if !f.Watermark().Equal(c.get().Add(-2 * time.Hour)) {
+		t.Fatal("the watermark moved past a chat with no room")
+	}
+	noRoom = false
+	c.add(RetrySoon)
+	if err := in.Run(context.Background(), ReasonTimer); err != nil || f.db["first"] != 1 {
+		t.Fatalf("err %v, held %d", err, f.db["first"])
+	}
+}
+
+// TestAnOldUnfinishedPassListsAgain: a pass that has not finished after
+// ResumeMaxAge lists the chats again from the same watermark, so a chat
+// that changed in the meantime is not left for the next pass.
+func TestAnOldUnfinishedPassListsAgain(t *testing.T) {
+	noPace(t)
+	f := newFakeDiscord()
+	c := &clock{now: time.Date(2026, 4, 1, 9, 0, 0, 0, time.UTC)}
+	in := newIncoming(f, c)
+	f.watermark = c.get()
+	c.add(time.Hour)
+	f.deliver(chatID(0), "a", c.get(), false)
+	c.add(time.Hour)
+	f.failOn = func(networkid.PortalID, string) error {
+		return &linktransport.Error{Code: linktransport.CodeDeviceOffline}
+	}
+	if err := in.Run(context.Background(), ReasonOnline); err == nil {
+		t.Fatal("want the link error")
+	}
+	c.add(ResumeMaxAge + time.Minute)
+	f.deliver(chatID(1), "b", c.get().Add(-5*time.Minute), false)
+	f.failOn = nil
+	if err := in.Run(context.Background(), ReasonOnline); err != nil {
+		t.Fatal(err)
+	}
+	if f.passes != 2 || f.db["a"] != 1 || f.db["b"] != 1 {
+		t.Fatalf("passes %d, held %v", f.passes, f.db)
+	}
+}
